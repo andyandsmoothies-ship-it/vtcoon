@@ -1,0 +1,17 @@
+{
+  "version": "2.1",
+  "mode": "production",
+  "preset": "webgame_3d",
+  "skillInstall": "curated",
+  "strictScope": true,
+  "strictRoleSplit": true,
+  "checks": [
+    { "name": "slop-lint", "command": "node scripts/lint_slop.mjs" },
+    { "name": "ui-lint", "command": "node scripts/lint_ui.mjs" },
+    { "name": "i18n-parity", "command": "node scripts/check_reason_i18n_parity.mjs" },
+    { "name": "ssot-drift", "command": "node scripts/audit_ssot_drift.mjs" },
+    { "name": "boundaries", "command": "node scripts/lint_boundaries.mjs" },
+    { "name": "phantom-deps", "module": "./check_phantom_deps.mjs", "export": "checkPhantomDeps" }
+  ],
+  "complexityMax": 22
+}

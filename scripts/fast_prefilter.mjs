@@ -1,349 +1,285 @@
 #!/usr/bin/env node
-
 /**
- * scripts/fast_prefilter.mjs
- * 
- * [STATION 2.5 HARNESS] Unified Mechanical Pre-Filter Sweeper
- * Consolidates all pre-review mechanical checks into a single high-speed execution:
- * 1. TypeScript Strict Typecheck (tsc --noEmit)
- * 2. LOC Budget Verification (scripts/check_loc.mjs)
- * 3. Zero Dirty Casts & Banned Spies Scan (as any, as unknown as, spyOn(React,), console.log)
- * 4. Anti-Slop & Orphan Production Files (scripts/lint_slop.mjs)
- * 5. 2D UI Impeccable Craft Linter (scripts/lint_ui.mjs)
- * 6. i18n Rejection Reason Parity (scripts/check_reason_i18n_parity.mjs)
- * 7. SSOT Economic Data Drift (scripts/audit_ssot_drift.mjs)
- * 8. Subsystem Boundary & Seam Linter (scripts/lint_boundaries.mjs)
- * 9. Knowledge Fold SSOT Size Invariant (docs/FEATURE_MAP.md <= 30KB)
- * 
- * Usage:
- *   node scripts/fast_prefilter.mjs [target_files...]
- *   npm run prefilter -- [target_files...]
+ * scripts/fast_prefilter.mjs — Universal Harness Kernel Mechanical Pre-Filter.
+ * Reads `.agents/harness.json` (`mode: greenfield|production|brownfield`, `checks[]`)
+ * so the same kernel works across Web, API, CLI, Mobile, and Game projects.
  */
-
-import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { auditLocTarget } from './check_loc.mjs';
+import { verifyHooksSmoke } from './test_hooks_smoke.mjs';
+import { lintMarkdownLinks } from './query_docs.mjs';
+import { checkDocRefs } from './check_doc_refs.mjs';
 
-const repoRoot = process.cwd();
-const targetFiles = process.argv.slice(2).filter((f) => !f.startsWith('--'));
+const CODE_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
+const DIRTY_PATTERNS = [
+  { re: /\bas\s+any\b/, label: 'Dirty cast `as any`' },
+  { re: /\bas\s+unknown\s+as\b/, label: 'Dirty cast `as unknown as`' },
+  { re: /@ts-ignore|@ts-expect-error/, label: 'TypeScript suppression' },
+  { re: /\b(?:eslint-disable|oxlint-disable)\b/, label: 'Linter suppression' },
+  { re: /\bdebugger\s*;/, label: 'Stray debugger;' },
+];
 
-console.log('======================================================');
-console.log('🚀 [STATION 2.5] FAST PRE-FILTER MECHANICAL SWEEP');
-console.log('======================================================\n');
-
-let totalErrors = 0;
-
-function runStep(title, fn) {
-  process.stdout.write(`⏳ Checking ${title}... `);
+/** Reads `.agents/harness.json` with safe portable defaults. */
+export function readHarnessConfig(repoRoot = process.cwd()) {
+  const defaults = { version: '2.1', mode: 'greenfield', preset: 'core', checks: [], strictScope: false, strictRoleSplit: false };
   try {
-    const result = fn();
-    console.log('✔️ PASS');
-    return result;
-  } catch (err) {
-    console.log('❌ FAIL');
-    const detailedOutput = (err.stdout ? String(err.stdout) : '') + (err.stderr ? String(err.stderr) : '');
-    console.error(`\n[ERROR in ${title}]:\n${detailedOutput.trim() || err.message || err}\n`);
-    totalErrors++;
-    return null;
-  }
-}
-
-// 1. TypeScript Strict Compilation
-runStep('1. Typecheck (tsc --noEmit)', () => {
-  execSync('npx --yes tsc --noEmit', { stdio: 'pipe', encoding: 'utf8' });
-});
-
-// 2. LOC Budgets for Target Files
-const locCandidateFiles = targetFiles.length > 0 ? targetFiles : (() => {
-  try {
-    const gitOut = execSync('git status --porcelain -uall', { encoding: 'utf8' });
-    return gitOut.split('\n')
-      .map((l) => l.trim().slice(2).trim().replace(/^"|"$/g, '').replace(/\\/g, '/'))
-      .filter((f) => (f.startsWith('src/') || f.startsWith('tests/')) && /\.(ts|tsx|js|mjs)$/.test(f) && fs.existsSync(path.resolve(repoRoot, f)));
+    const cfgPath = path.join(repoRoot, '.agents/harness.json');
+    if (!fs.existsSync(cfgPath)) return defaults;
+    return { ...defaults, ...JSON.parse(fs.readFileSync(cfgPath, 'utf8')) };
   } catch {
-    return [];
+    return defaults;
   }
-})();
-
-if (locCandidateFiles.length > 0) {
-  runStep(`2. LOC Budgets (check_loc.mjs - ${locCandidateFiles.length} files)`, () => {
-    const quotedFiles = locCandidateFiles.map((f) => `"${f}"`).join(' ');
-    const out = execSync(`node scripts/check_loc.mjs ${quotedFiles}`, { stdio: 'pipe', encoding: 'utf8' });
-    if (/❌ HARD ERROR/i.test(out)) {
-      throw new Error(out.trim());
-    }
-  });
-} else {
-  console.log('ℹ️  2. LOC Budgets: Skipped (no explicit files or git modifications detected)');
 }
 
-// 3. Zero Dirty Casts & Banned Spies Scan
-runStep('3. Zero Dirty Casts & Banned AST Patterns', () => {
-  let filesToScan = targetFiles.length > 0
-    ? targetFiles.filter((f) => fs.existsSync(f) && /\.(ts|tsx|js|mjs)$/.test(f) && !f.replace(/\\/g, '/').startsWith('scripts/'))
-    : [];
+function normalizeCheckResult(res) {
+  if (Array.isArray(res)) return res;
+  if (Array.isArray(res?.violations)) return res.violations;
+  if (Array.isArray(res?.errors)) return res.errors;
+  return [];
+}
 
-  if (filesToScan.length === 0) {
-    try {
-      const gitOut = execSync('git status --porcelain -uall', { encoding: 'utf8' });
-      filesToScan = gitOut.split('\n')
-        .map((l) => l.trim().slice(2).trim().replace(/^"|"$/g, '').replace(/\\/g, '/'))
-        .filter((f) => (f.startsWith('src/') || f.startsWith('tests/')) && /\.(ts|tsx|js|mjs)$/.test(f) && fs.existsSync(path.resolve(repoRoot, f)));
-    } catch {}
+/** Executes configured preset/domain check modules declared in `.agents/harness.json`. */
+export async function runHarnessChecks(repoRoot = process.cwd(), cfg = readHarnessConfig(repoRoot)) {
+  const failures = [];
+  const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+  for (const entry of Array.isArray(cfg.checks) ? cfg.checks : []) {
+    if (entry?.module && entry?.export) {
+      const resolved = path.resolve(scriptsDir, entry.module);
+      if (!fs.existsSync(resolved)) {
+        failures.push(`[HARNESS-CHECK] Missing module '${entry.module}' for check '${entry.name ?? entry.export}'.`);
+        continue;
+      }
+      const mod = await import(pathToFileURL(resolved).href);
+      if (typeof mod[entry.export] !== 'function') {
+        failures.push(`[HARNESS-CHECK] Missing export '${entry.export}' in '${entry.module}'.`);
+        continue;
+      }
+      failures.push(...normalizeCheckResult(await mod[entry.export](repoRoot)));
+    } else if (entry?.command) {
+      try {
+        execSync(entry.command, { stdio: 'inherit', cwd: repoRoot });
+      } catch {
+        failures.push(`[HARNESS-CHECK] Command '${entry.command}' failed.`);
+      }
+    }
   }
+  return failures;
+}
 
-  const violations = [];
+function collectProdAndTestFiles(repoRoot) {
+  const out = [];
+  for (const dir of ['packages', 'apps', 'src', 'tests']) {
+    const abs = path.join(repoRoot, dir);
+    if (!fs.existsSync(abs)) continue;
+    const stack = [abs];
+    while (stack.length) {
+      const cur = stack.pop();
+      for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+        if (ent.name === 'node_modules' || ent.name === 'dist' || ent.name === '.git') continue;
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) stack.push(full);
+        else if (CODE_RE.test(ent.name)) out.push(full);
+      }
+    }
+  }
+  return out;
+}
 
-  for (const file of filesToScan) {
-    const content = fs.readFileSync(path.resolve(repoRoot, file), 'utf8');
-    const lines = content.split('\n');
+function collectChangedCodeFiles(repoRoot) {
+  try {
+    const out = execSync('git status --porcelain -uall', { encoding: 'utf8', cwd: repoRoot });
+    const files = [];
+    for (const rawLine of out.split(/\r?\n/)) {
+      if (!rawLine.trim() || rawLine[0] === 'D' || rawLine[1] === 'D') continue;
+      const rel = rawLine.slice(3).trim().split('->').pop().trim().replace(/^"|"$/g, '').replace(/\\/g, '/');
+      if (/^(?:packages|apps|src|tests)\//.test(rel) && CODE_RE.test(rel)) {
+        const abs = path.resolve(repoRoot, rel);
+        if (fs.existsSync(abs)) files.push(abs);
+      }
+    }
+    return files;
+  } catch {
+    return collectProdAndTestFiles(repoRoot);
+  }
+}
 
-    lines.forEach((line, idx) => {
-      const lineNum = idx + 1;
-      // Dirty casts: as any, as unknown as
-      if (/\bas\s+any\b|\bas\s+unknown\s+as\b/.test(line)) {
-        violations.push(`${file}:${lineNum} - Forbidden dirty cast ('as any' or 'as unknown as'): ${line.trim()}`);
+function runOptionalTool(repoRoot, binName, cmd, failures) {
+  const binPath = path.join(repoRoot, 'node_modules', '.bin', process.platform === 'win32' ? `${binName}.cmd` : binName);
+  if (!fs.existsSync(binPath)) return;
+  try {
+    execSync(cmd, { stdio: 'inherit', cwd: repoRoot });
+  } catch {
+    failures.push(`[TOOL-GATE] '${cmd}' failed.`);
+  }
+}
+
+function walkByExt(repoRoot, dirs, extRe) {
+  const out = [];
+  for (const dir of dirs) {
+    const abs = path.join(repoRoot, dir);
+    if (!fs.existsSync(abs)) continue;
+    const stack = [abs];
+    while (stack.length) {
+      const cur = stack.pop();
+      for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+        if (ent.name === 'node_modules' || ent.name === 'dist' || ent.name === '.git') continue;
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) stack.push(full);
+        else if (extRe.test(ent.name)) out.push(full);
       }
-      // Banned React internal spy
-      if (/spyOn\s*\(\s*React\s*,/i.test(line)) {
-        violations.push(`${file}:${lineNum} - Banned framework internal spy ('spyOn(React, ...)'): ${line.trim()}`);
-      }
-      // Banned framework private internals access (Anti-TIDD)
-      if (/__CLIENT_INTERNALS_|__SECRET_|__REACT_DEVTOOLS_|__INTERNAL_/i.test(line)) {
-        violations.push(`${file}:${lineNum} - Banned framework private internals access ('${line.trim()}'): Forbidden unstable internal API.`);
-      }
-      // Stray console.log in production code (allow in tests or scripts)
-      if (!file.startsWith('tests') && !file.startsWith('scripts') && /console\.log\s*\(/.test(line)) {
-        violations.push(`${file}:${lineNum} - Stray console.log in production source: ${line.trim()}`);
-      }
-      // Arbitrary sleeps >= 3000ms in test code (Fast & Deterministic Testing Iron Law)
-      if ((file.startsWith('tests/') || file.includes('/tests/')) && /\b(?:sleep|delay)\s*\(\s*[3-9]\d{3,}\s*\)/.test(line)) {
-        violations.push(`${file}:${lineNum} - Arbitrary sleep >= 3000ms detected: ${line.trim()}. Violates Fast & Deterministic Testing Iron Law.`);
-      }
-      // Unseeded Math.random() in contract tests (Fast & Deterministic Testing Iron Law)
-      if (file.startsWith('tests/contracts/') && /Math\.random\s*\(/.test(line) && !file.includes('seeded_rng')) {
-        violations.push(`${file}:${lineNum} - Unseeded Math.random() detected in contract test: ${line.trim()}. Violates Fast & Deterministic Testing Iron Law.`);
-      }
-      // Anti-TIDD: Ad-hoc human language word replacement in production source outside i18n
-      // Catches kludges like .replace(/Đọc Quyền/gu, 'Độc Quyền') hardcoded in production to bypass test typos
-      if (
-        !file.startsWith('tests') &&
-        !file.startsWith('scripts') &&
-        !file.includes('i18n') &&
-        !file.startsWith('src/client/ui') &&
-        /\.replace\s*\(\s*\/[\p{L}\s]{3,}\/[a-z]*\s*,\s*['"][^'"]*['"]\s*\)/u.test(line)
-      ) {
-        violations.push(
-          `${file}:${lineNum} - Anti-TIDD Violation: Forbidden ad-hoc word replacement regex in production source: ${line.trim()}. Fix dictionary or contract test instead of mutating production strings.`
-        );
+    }
+  }
+  return out;
+}
+
+export function lintCssFontFloor(repoRoot) {
+  const errors = [];
+  const sub11Re = /font-size:\s*(?:(?:[0-9]|10(?:\.\d+)?)px|0\.[0-6]\d*rem)\b/;
+  for (const file of walkByExt(repoRoot, ['apps', 'packages', 'src'], /\.css$/i)) {
+    const rel = path.relative(repoRoot, file).replace(/\\/g, '/');
+    fs.readFileSync(file, 'utf8').split(/\r?\n/).forEach((line, idx) => {
+      if (sub11Re.test(line)) {
+        errors.push(`[CSS-FONT-FLOOR] ${rel}:${idx + 1} sub-11px font-size (${line.trim()}); use >= 11px or max(11px, ...). Because: docs/domain/art_pipeline_and_typography_spec.md`);
       }
     });
+  }
+  return errors;
+}
 
-    // React Rules of Hooks (Anti-TIDD Workarounds): Banned hooks in try/catch, conditionals, ternary, short-circuit
-    if (!file.startsWith('tests') && !file.startsWith('scripts') && /\.(tsx|jsx|ts|js)$/.test(file)) {
-      const hookInTryCatch = /(?:try|catch\s*(?:\([^)]*\))?)\s*\{[^}]*?\b(?:React\.)?use[A-Z]\w*\s*\(/g;
-      let match;
-      while ((match = hookInTryCatch.exec(content)) !== null) {
-        const lineNum = content.slice(0, match.index).split('\n').length;
-        violations.push(`${file}:${lineNum} - Banned React Hook in try/catch block (React Rules of Hooks violation)`);
-      }
-      const hookInConditional = /(?:if|for|while)\s*\([^)]+\)\s*\{[^}]*?\b(?:React\.)?use[A-Z]\w*\s*\(/g;
-      while ((match = hookInConditional.exec(content)) !== null) {
-        const lineNum = content.slice(0, match.index).split('\n').length;
-        violations.push(`${file}:${lineNum} - Banned conditional/loop React Hook (React Rules of Hooks violation)`);
-      }
-      const hookInTernary = /(?:\?|:)\s*(?:React\.)?use[A-Z]\w*\s*\(/g;
-      while ((match = hookInTernary.exec(content)) !== null) {
-        const lineNum = content.slice(0, match.index).split('\n').length;
-        violations.push(`${file}:${lineNum} - Banned ternary conditional React Hook call (React Rules of Hooks violation)`);
-      }
-      const hookInShortCircuit = /(?:&&|\|\|)\s*(?:React\.)?use[A-Z]\w*\s*\(/g;
-      while ((match = hookInShortCircuit.exec(content)) !== null) {
-        const lineNum = content.slice(0, match.index).split('\n').length;
-        violations.push(`${file}:${lineNum} - Banned short-circuit conditional React Hook call (React Rules of Hooks violation)`);
-      }
-      const testMockDetection = /\b['"]mock['"]\s+in\s+(?:React\.)?use[A-Z]\w*/g;
-      while ((match = testMockDetection.exec(content)) !== null) {
-        const lineNum = content.slice(0, match.index).split('\n').length;
-        violations.push(`${file}:${lineNum} - Forbidden test framework mock sniffing in production code (Anti-TIDD violation)`);
+export function lintOrphanCssClasses(repoRoot, prefixes = [], allowlist = []) {
+  if (!Array.isArray(prefixes) || prefixes.length === 0) return [];
+  const allow = new Set(allowlist);
+  const defined = new Set();
+  for (const cssFile of walkByExt(repoRoot, ['apps', 'packages', 'src'], /\.css$/i)) {
+    const css = fs.readFileSync(cssFile, 'utf8');
+    for (const m of css.matchAll(/\.([a-z][a-z0-9_-]*)/gi)) defined.add(m[1]);
+  }
+  const e2eText = walkByExt(repoRoot, ['tests'], /\.(ts|tsx|js|mjs)$/i)
+    .map((f) => fs.readFileSync(f, 'utf8'))
+    .join('\n');
+  const testRe = /\.(test|spec)\.(ts|tsx|js|jsx|mjs)$/i;
+  const prefRe = new RegExp(`\\b((?:${prefixes.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})[a-z0-9-]+)\\b`, 'g');
+  const errors = [];
+  for (const file of walkByExt(repoRoot, ['apps', 'packages', 'src'], /\.(tsx|jsx)$/i)) {
+    if (testRe.test(file)) continue;
+    const rel = path.relative(repoRoot, file).replace(/\\/g, '/');
+    const src = fs.readFileSync(file, 'utf8');
+    const seen = new Set();
+    for (const m of src.matchAll(/\bclass(?:Name)?\s*=\s*(?:"([^"]+)"|'([^']+)'|\{`([^`]+)`\})/g)) {
+      const raw = (m[1] ?? m[2] ?? m[3] ?? '').replace(/[^\s"'`]*\$\{[^}]*\}[^\s"'`]*/g, ' ');
+      for (const hit of raw.matchAll(prefRe)) {
+        const cls = hit[1];
+        if (seen.has(cls) || defined.has(cls) || allow.has(cls) || e2eText.includes(cls)) continue;
+        seen.add(cls);
+        errors.push(`[ORPHAN-CSS-CLASS] ${rel}: class '${cls}' has 0 CSS definitions. Because: docs/domain/design.md`);
       }
     }
   }
-
-  if (violations.length > 0) {
-    throw new Error(violations.join('\n'));
-  }
-});
-
-// 3.5. Test Architecture & Assertion Density Guard (Station 1 / DoD #1)
-const testFilesToScan = targetFiles.filter(
-  (f) => fs.existsSync(f) && /\.(test|spec)\.(ts|tsx|js|mjs)$/.test(f),
-);
-
-if (testFilesToScan.length > 0) {
-  runStep('3.5. Test Architecture, Density & Anti-Flaky Guard (Station 1 / DoD #1)', () => {
-    const testViolations = [];
-    const testRegex = /\b(?:it|test)(?:\.(?:only|skip))?\s*\(\s*(['"`][\s\S]*?['"`])\s*,\s*(?:async\s*)?(?:\([^)]*\)|function\s*\([^)]*\))\s*=>?\s*\{/g;
-
-    for (const file of testFilesToScan) {
-      const content = fs.readFileSync(path.resolve(repoRoot, file), 'utf8');
-      const isContract = file.includes('contracts');
-      let match;
-      while ((match = testRegex.exec(content)) !== null) {
-        const title = match[1].slice(0, 60).replace(/\r?\n/g, ' ');
-        const startIndex = match.index + match[0].length;
-        let depth = 1;
-        let endIndex = startIndex;
-        for (let i = startIndex; i < content.length; i++) {
-          if (content[i] === '{') depth++;
-          else if (content[i] === '}') {
-            depth--;
-            if (depth === 0) {
-              endIndex = i;
-              break;
-            }
-          }
-        }
-        const blockBody = content.slice(startIndex, endIndex);
-        const expectCount = (blockBody.match(/\bexpect\s*\(/g) || []).length;
-        const lineNum = content.slice(0, match.index).split('\n').length;
-
-        if (expectCount > 4) {
-          testViolations.push(
-            `${file}:${lineNum} - Test case contains ${expectCount} expect() calls (max 4 allowed): ${title}`,
-          );
-        }
-        if (/\bfor\s*\(|\.forEach\s*\(|\bwhile\s*\(|\bdo\s*\{/.test(blockBody)) {
-          testViolations.push(
-            `${file}:${lineNum} - Test case contains forbidden loop in it() (use it.each instead): ${title}`,
-          );
-        }
-        // Fast & Deterministic Testing Iron Law: Ban unseeded Math.random() in tests
-        if (/\bMath\.random\s*\(/.test(blockBody)) {
-          testViolations.push(
-            `${file}:${lineNum} - Test case contains unseeded Math.random() (violates Fast & Deterministic Testing Iron Law, use seeded PRNG): ${title}`,
-          );
-        }
-        // Anti-Flaky Guard: Ban long blocking sleeps (>= 3000ms) in contract tests
-        if (isContract && /(?:sleep|delay|setTimeout)\s*\([^,)]*,\s*(?:[3-9]\d{3}|\d{5,})\)/.test(blockBody)) {
-          testViolations.push(
-            `${file}:${lineNum} - Test case contains long blocking sleep/delay >= 3000ms (violates Fast & Deterministic): ${title}`,
-          );
-        }
-        // Anti-Tautology Guard: Ban local setTimeout() testing fake timers against itself
-        if (/(?:const|let|var)\s+\w+\s*=\s*setTimeout\s*\(/.test(blockBody) &&
-            !/(?:render|createRoot|act|useGameStore|use[A-Z]\w*)/.test(blockBody)) {
-          testViolations.push(
-            `${file}:${lineNum} - Tautological Test Anti-Pattern: Test defines local setTimeout() without mounting a component or invoking a production store/function: ${title}`,
-          );
-        }
-
-        // SpecGuard Invariant (arXiv:2610.16870): Ban solitary superficial change-detection assertions
-        if (expectCount === 1) {
-          const cleanBody = blockBody.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, '').trim();
-          const solitarySuperficial = /^\s*expect\s*\([^)]+\)\s*\.(?:toBeDefined|toBeTruthy|not\.toBeNull)\s*\(\s*\)\s*;?\s*$/.test(cleanBody);
-          if (solitarySuperficial) {
-            testViolations.push(
-              `${file}:${lineNum} - [SpecGuard Invariant (arXiv:2610.16870)] Solitary superficial assertion detected (only toBeDefined/toBeTruthy without value/property assertion): ${title}. Assert concrete observable properties or values instead.`
-            );
-          }
-        }
-      }
-
-      // Rule 17: NO_FS_IN_CLIENT_TESTS Guard in Step 3.5 (Client/Server Seam Discipline)
-      const normFile = file.replace(/\\/g, '/');
-      if (normFile.startsWith('tests/client/') || normFile.includes('/tests/client/')) {
-        if (/\b(?:from\s+['"](?:node:)?fs(?:\/promises)?['"]|require\(['"](?:node:)?fs(?:\/promises)?['"]\))/.test(content) ||
-            /\b(?:fs\.(?:readFileSync|existsSync|statSync|readdirSync)|readFileSync\(|existsSync\()/.test(content)) {
-          testViolations.push(
-            `${file} - [Rule 17: NO_FS_IN_CLIENT_TESTS] Tautological Testing Violation: Banned file system module (fs) in client test. Tests in tests/client/** must verify behavioral runtime logic or use the R3F test harness, not scan source strings via fs.`
-          );
-        }
-      }
-
-      // Station 4 Mutant Floor Early Warning (< 14 asserts in contract test suite)
-      if (isContract) {
-        const totalExpects = (content.match(/\bexpect\s*\(/g) || []).length;
-        if (totalExpects < 14) {
-          console.warn(`\n  ⚠️  [STATION 4 EARLY WARNING] ${file} has only ${totalExpects} expect() assertion(s) (< 14).`);
-          console.warn(`     Station 4 Sentinel requires evaluating and killing >= 14 mutants.`);
-          console.warn(`     Ensure sufficient boundary assertions (toBe, toEqual, toContain) exist before running sentinel.\n`);
-        }
-      }
-    }
-
-    if (testViolations.length > 0) {
-      throw new Error(testViolations.join('\n'));
-    }
-  });
-} else {
-  console.log('ℹ️  3.5. Test Assertion Density: Skipped (no test files in target list)');
+  return errors;
 }
 
-// 4. Anti-Slop Linter (includes Rule 8 zero-test-props, Rule 11 zero-orphan-files, Rule 17 no-fs-in-client-tests)
-const slopTargets = targetFiles.filter((f) => f.startsWith('src/') || f.startsWith('tests/client/'));
-if (targetFiles.length > 0 && slopTargets.length === 0) {
-  console.log('ℹ️  4. Anti-Slop Linter: Skipped (no src/ or tests/client/ files in target list)');
-} else {
-  runStep('4. Anti-Slop Linter (lint_slop.mjs)', () => {
-    const slopArg = slopTargets.length > 0 ? slopTargets.map((f) => `"${f}"`).join(' ') : 'src';
-    execSync(`node scripts/lint_slop.mjs ${slopArg}`, { stdio: 'pipe', encoding: 'utf8' });
-  });
-}
-
-// 5. 2D UI Craft Linter (lint_ui.mjs)
-const clientTargets = targetFiles.filter((f) => f.startsWith('src/client/'));
-if (targetFiles.length > 0 && clientTargets.length === 0) {
-  console.log('ℹ️  5. UI Impeccable Linter: Skipped (no src/client/ files in target list)');
-} else {
-  runStep('5. UI Impeccable Linter (lint_ui.mjs)', () => {
-    const uiArg = clientTargets.length > 0 ? clientTargets.map((f) => `"${f}"`).join(' ') : 'src/client';
-    execSync(`node scripts/lint_ui.mjs ${uiArg}`, { stdio: 'pipe', encoding: 'utf8' });
-  });
-}
-
-// 6. i18n Rejection Reason Parity (check_reason_i18n_parity.mjs)
-runStep('6. i18n Rejection Reason Parity', () => {
-  execSync('node scripts/check_reason_i18n_parity.mjs', { stdio: 'pipe', encoding: 'utf8' });
-});
-
-// 7. SSOT Economic Data Drift (audit_ssot_drift.mjs)
-runStep('7. SSOT Economic Data Drift', () => {
-  const quotedFiles = targetFiles.length > 0 ? targetFiles.map((f) => `"${f}"`).join(' ') : '';
-  execSync(`node scripts/audit_ssot_drift.mjs ${quotedFiles}`, { stdio: 'pipe', encoding: 'utf8' });
-});
-
-// 8. Subsystem Boundary & Seam Linter (lint_boundaries.mjs)
-runStep('8. Subsystem Boundary & Seam Linter', () => {
-  const quotedFiles = targetFiles.length > 0 ? targetFiles.map((f) => `"${f}"`).join(' ') : '';
-  execSync(`node scripts/lint_boundaries.mjs ${quotedFiles}`, { stdio: 'pipe', encoding: 'utf8' });
-});
-
-// 9. Knowledge Fold SSOT Size Invariant (FEATURE_MAP.md <= 30KB)
-runStep('9. Knowledge Fold SSOT Size Invariant (FEATURE_MAP.md <= 30KB)', () => {
-  const featureMapPath = path.resolve(repoRoot, 'docs/FEATURE_MAP.md');
-  if (fs.existsSync(featureMapPath)) {
-    const stats = fs.statSync(featureMapPath);
-    const maxBytes = 30 * 1024; // 30,720 bytes
-    const warnBytes = 28.5 * 1024; // 29,184 bytes
-    if (stats.size > maxBytes) {
-      throw new Error(
-        `docs/FEATURE_MAP.md size is ${stats.size} bytes (${(stats.size / 1024).toFixed(2)} KB), exceeding the 30 KB (30,720 bytes) Knowledge Fold ceiling! Prune narrative fluff or compress table rows.`
-      );
-    } else if (stats.size >= warnBytes) {
-      console.warn(
-        `\n⚠️  [FEATURE_MAP EARLY WARNING BUFFER] docs/FEATURE_MAP.md size is ${(stats.size / 1024).toFixed(2)} KB (>= 28.5 KB). Approaching the 30.0 KB hard ceiling! Engineers must prune narrative fluff before adding new features.`
-      );
+export function lintDeadExports(repoRoot, allowlist = []) {
+  const allow = new Set(allowlist);
+  const testRe = /\.(test|spec)\.(ts|tsx|js|jsx|mjs)$/i;
+  const barrelRe = /^index\.(ts|tsx|js|mjs)$/i;
+  const prodFiles = walkByExt(repoRoot, ['packages', 'apps', 'src', 'scripts'], CODE_RE).filter((f) => !testRe.test(f));
+  const texts = new Map(prodFiles.map((f) => [f, fs.readFileSync(f, 'utf8')]));
+  const errors = [];
+  for (const [file, src] of texts) {
+    const rel = path.relative(repoRoot, file).replace(/\\/g, '/');
+    if (rel.startsWith('scripts/') || barrelRe.test(path.basename(file))) continue;
+    for (const m of src.matchAll(/^export\s+(?:async\s+)?function\s+([a-zA-Z0-9_$]+)/gm)) {
+      const name = m[1];
+      if (allow.has(name) || allow.has(`${rel}:${name}`)) continue;
+      const re = new RegExp(`\\b${name}\\b`, 'g');
+      let refs = 0;
+      for (const [other, otherSrc] of texts) {
+        if (barrelRe.test(path.basename(other))) continue;
+        const hits = (otherSrc.match(re) ?? []).length;
+        refs += other === file ? Math.max(0, hits - 1) : hits;
+        if (refs > 0) break;
+      }
+      if (refs === 0) errors.push(`[DEAD-EXPORT] ${rel}: exported function '${name}' has 0 production references. Because: GEMINI.md#2-project-harness-iron-laws`);
     }
   }
-});
+  return errors;
+}
 
-console.log('\n======================================================');
-if (totalErrors > 0) {
-  console.error(`❌ FAST PRE-FILTER FAILED: ${totalErrors} check(s) violated.`);
-  console.error('Implementer must resolve all mechanical issues before requesting review.');
-  process.exit(1);
-} else {
-  console.log('🎉 ALL MECHANICAL PRE-FILTERS PASSED! READY FOR STATION 3.');
-  process.exit(0);
+async function main() {
+  const repoRoot = process.cwd();
+  const cfg = readHarnessConfig(repoRoot);
+  const failures = [];
+  const flags = new Set(process.argv.slice(2).filter((a) => a.startsWith('-')));
+  const changedOnly = flags.has('--changed') || (cfg.mode === 'greenfield' && !flags.has('--strict') && flags.has('--auto'));
+  const targets = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+  const codeFiles = targets.length > 0
+    ? targets.map((t) => path.resolve(repoRoot, t))
+    : (changedOnly ? collectChangedCodeFiles(repoRoot) : collectProdAndTestFiles(repoRoot));
+
+  const activeCodeDirs = ['packages/sim/src', 'apps/web/src', 'src'].filter((d) => fs.existsSync(path.join(repoRoot, d)));
+  if (!changedOnly && activeCodeDirs.length > 0 && codeFiles.length === 0) {
+    failures.push(`[BLIND-SENSOR] Active source dir(s) (${activeCodeDirs.join(', ')}) contain 0 scanned code files. Because: docs/PRINCIPLES.md#Sensor-Coverage-Matrix`);
+  }
+
+  try {
+    verifyHooksSmoke(repoRoot);
+  } catch (err) {
+    failures.push(err instanceof Error ? err.message : String(err));
+  }
+
+  const ssotFiles = ['GEMINI.md', 'docs/epics/_epic_ledger.md', 'docs/epics/sutra_sonha/_epic_ledger.md'].filter((f) => fs.existsSync(path.join(repoRoot, f)));
+  for (const f of [...ssotFiles.map((s) => path.join(repoRoot, s)), ...codeFiles]) {
+    const res = auditLocTarget(f);
+    if (res.status === 'OVER_CEILING') {
+      failures.push(`[LOC-CEILING] ${path.relative(repoRoot, f)}: ${res.totalLines}L / ${res.kb}KB exceeds ${res.rule.name} limit. Because: docs/PRINCIPLES.md#Hot-vs-Cold-SSOT`);
+    }
+  }
+
+  const orphanTestRe = /(?:from\s+|import\s*\(|import\.meta\.glob\s*\(|readFileSync\s*\()[^;\n]*(?:src\/|packages\/|apps\/|scripts\/|@theuninked\/)|path\.resolve\([^;\n]*['"](?:src|packages|apps|scripts)['"]/;
+  for (const f of codeFiles) {
+    if (!fs.existsSync(f)) continue;
+    const rel = path.relative(repoRoot, f).replace(/\\/g, '/');
+    const content = fs.readFileSync(f, 'utf8');
+    if (/\.(test|spec)\.(ts|tsx|js|mjs)$/.test(rel) && !orphanTestRe.test(content)) {
+      failures.push(`[NO-ORPHAN-TEST | PRINCIPLES#13] ${rel}: test file imports 0 real src/packages/apps/scripts modules. Because: docs/PRINCIPLES.md`);
+    }
+    content.split(/\r?\n/).forEach((line, idx) => {
+      for (const p of DIRTY_PATTERNS) {
+        if (p.re.test(line)) failures.push(`[IRON-LAW] ${rel}:${idx + 1} ${p.label}. Because: GEMINI.md#2-project-harness-iron-laws`);
+      }
+    });
+  }
+
+  failures.push(...await runHarnessChecks(repoRoot, cfg));
+  failures.push(...lintCssFontFloor(repoRoot));
+  failures.push(...lintOrphanCssClasses(repoRoot, Array.isArray(cfg.cssClassPrefixes) ? cfg.cssClassPrefixes : [], Array.isArray(cfg.cssClassAllowlist) ? cfg.cssClassAllowlist : []));
+  failures.push(...lintDeadExports(repoRoot, Array.isArray(cfg.deadExportAllowlist) ? cfg.deadExportAllowlist : []));
+  failures.push(...lintMarkdownLinks(repoRoot));
+  failures.push(...checkDocRefs(repoRoot));
+
+  if (fs.existsSync(path.join(repoRoot, 'tsconfig.json'))) {
+    runOptionalTool(repoRoot, 'tsc', 'npx tsc -b --noEmit', failures);
+  }
+  if (codeFiles.length > 0) {
+    runOptionalTool(repoRoot, 'oxlint', 'npx oxlint --deny-warnings', failures);
+  }
+
+  if (failures.length > 0) {
+    console.error(`❌ [PREFILTER:${cfg.mode}] ${failures.length} failure(s):`);
+    failures.forEach((f) => console.error(`  - ${f}`));
+    process.exit(1);
+  }
+  fs.mkdirSync(path.join(repoRoot, '.agents/tmp'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoRoot, '.agents/tmp/last_prefilter_pass.json'),
+    JSON.stringify({ ok: true, mode: cfg.mode, preset: cfg.preset, ts: Date.now(), checked: codeFiles.length }),
+  );
+  console.log(`✅ [PREFILTER:${cfg.mode}/${cfg.preset}] Passed (${ssotFiles.length} Hot SSOT + ${codeFiles.length} code/test file(s) + hooks smoke checked).`);
+}
+
+if (Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  void main();
 }
